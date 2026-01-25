@@ -137,6 +137,84 @@ fn create_session(name: &str, path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Get the current tmux session name
+pub fn get_current_session_name() -> Result<Option<String>> {
+    // Check if we're in tmux
+    if std::env::var("TMUX").is_err() {
+        return Ok(None);
+    }
+
+    let output = Command::new("tmux")
+        .args(["display-message", "-p", "#{session_name}"])
+        .output()?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(name))
+}
+
+/// Parse session name to extract pm_project and remote_id
+/// Session format: {pm_project}/{remote_id}
+pub fn parse_session_name(session_name: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = session_name.splitn(2, '/').collect();
+    if parts.len() == 2 {
+        Some((parts[0].to_string(), parts[1].to_string()))
+    } else {
+        None
+    }
+}
+
+/// Find task from current tmux session
+pub fn find_task_from_session() -> Result<Option<taskwarrior::Task>> {
+    let session_name = match get_current_session_name()? {
+        Some(name) => name,
+        None => return Ok(None),
+    };
+
+    let (pm_project, remote_id) = match parse_session_name(&session_name) {
+        Some(parts) => parts,
+        None => return Ok(None),
+    };
+
+    // "task" is the fallback value when remote_id is not set - can't search without it
+    if remote_id == "task" {
+        return Ok(None);
+    }
+
+    // Find by remote_id first (most reliable identifier)
+    if let Some(task) = taskwarrior::find_task_by_remote_id(&remote_id)? {
+        // If pm_project is "default" (fallback), accept any task with matching remote_id
+        if pm_project == "default" {
+            return Ok(Some(task));
+        }
+        // Otherwise verify pm_project matches (or task has no pm_project set)
+        match &task.pm_project {
+            Some(task_pm) if task_pm == &pm_project => return Ok(Some(task)),
+            None => return Ok(Some(task)),
+            _ => {} // pm_project doesn't match, continue to fallback
+        }
+    }
+
+    // Fallback: try exact match with both filters (only if pm_project isn't "default")
+    if pm_project != "default" {
+        let filter = format!(
+            "status:pending pm_project:{} remote_id:{}",
+            pm_project, remote_id
+        );
+        let tasks = taskwarrior::export_tasks(Some(&filter))?;
+        return Ok(tasks.into_iter().next());
+    }
+
+    Ok(None)
+}
+
 /// Switch to an existing session by name
 fn switch_to_session_by_name(name: &str) -> Result<()> {
     // Try using sesh first

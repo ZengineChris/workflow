@@ -10,6 +10,9 @@ pub struct Config {
 
     #[serde(default)]
     pub sync: SyncConfig,
+
+    #[serde(default)]
+    pub finish: FinishConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,12 +104,42 @@ impl Default for SyncConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinishConfig {
+    /// Optional AI command (receives context via stdin, outputs commit message)
+    #[serde(default)]
+    pub ai_command: Option<String>,
+
+    /// Base branch for rebasing
+    #[serde(default = "default_base_branch")]
+    pub default_base_branch: String,
+
+    /// Editor override (defaults to $EDITOR or nvim)
+    #[serde(default)]
+    pub editor: Option<String>,
+}
+
+fn default_base_branch() -> String {
+    "main".to_string()
+}
+
+impl Default for FinishConfig {
+    fn default() -> Self {
+        Self {
+            ai_command: None,
+            default_base_branch: default_base_branch(),
+            editor: None,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             github: None,
             azure: None,
             sync: SyncConfig::default(),
+            finish: FinishConfig::default(),
         }
     }
 }
@@ -148,6 +181,14 @@ include_linked_prs = true  # Fetch PR state for each work item
 
 [sync]
 conflict_strategy = "newest_wins"  # or "remote_wins", "local_wins"
+
+[finish]
+# Optional AI command (receives context via stdin, outputs commit message)
+# ai_command = "ollama run codellama"
+# Base branch for rebasing
+default_base_branch = "main"
+# Editor override (defaults to $EDITOR or nvim)
+# editor = "nvim"
 "#
     }
 }

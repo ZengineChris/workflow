@@ -1,0 +1,9 @@
+[tools]
+rust = "1.83"
+
+[tasks.setup]
+description = "Install Rust LSP and components"
+run = """
+rustup default 1.83.0
+rustup component add rust-analyzer clippy rustfmt
+"""

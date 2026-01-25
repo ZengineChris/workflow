@@ -1,6 +1,7 @@
 use crate::config::schema::AzureConfig;
 use crate::error::{Result, WfError};
 use crate::taskwarrior::{self, Task};
+use crate::worktree;
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -82,8 +83,40 @@ struct WorkItemUpdate {
     value: String,
 }
 
+/// Azure DevOps comment structure
+#[derive(Debug, Deserialize)]
+pub struct AzureComment {
+    pub id: u64,
+    pub text: String,
+    #[serde(rename = "createdBy")]
+    pub created_by: AzureIdentity,
+    #[serde(rename = "createdDate")]
+    pub created_date: String,
+    #[serde(rename = "modifiedDate")]
+    pub modified_date: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AzureIdentity {
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(rename = "uniqueName")]
+    pub unique_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AzureCommentsResponse {
+    comments: Vec<AzureComment>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateAzureCommentRequest {
+    text: String,
+}
+
 /// Get Azure PAT from configured command
-fn get_token(token_command: &str) -> Result<String> {
+pub fn get_token(token_command: &str) -> Result<String> {
     let parts: Vec<&str> = token_command.split_whitespace().collect();
     if parts.is_empty() {
         return Err(WfError::Config("Empty token command".to_string()));
@@ -104,7 +137,7 @@ fn get_token(token_command: &str) -> Result<String> {
 }
 
 /// Create HTTP client with Azure auth headers
-fn create_client(pat: &str) -> Result<reqwest::Client> {
+pub fn create_client(pat: &str) -> Result<reqwest::Client> {
     let auth = base64::engine::general_purpose::STANDARD.encode(format!(":{}", pat));
 
     let mut headers = HeaderMap::new();
@@ -128,6 +161,8 @@ pub async fn sync(config: &AzureConfig) -> Result<()> {
     for query in &config.queries {
         println!("  Syncing Azure project: {}...", query.project);
         sync_query(&client, config, query).await?;
+        // Check for closed work items and clean up
+        sync_closed_work_items(&client, config, query).await?;
     }
 
     Ok(())
@@ -169,6 +204,61 @@ async fn sync_query(
     for work_item_ref in &wiql_response.work_items {
         let work_item = fetch_work_item(client, &work_item_ref.url, query.include_linked_prs).await?;
         sync_work_item_to_taskwarrior(&work_item, query, config).await?;
+    }
+
+    Ok(())
+}
+
+/// Sync closed work items - detect and clean up local tasks for closed items
+async fn sync_closed_work_items(
+    client: &reqwest::Client,
+    config: &AzureConfig,
+    query: &crate::config::schema::AzureQuery,
+) -> Result<()> {
+    // Query for recently closed work items
+    // Common closed states: "Closed", "Done", "Resolved", "Removed"
+    let closed_query = format!(
+        "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '{}' AND [System.State] IN ('Closed', 'Done', 'Resolved', 'Removed') AND [System.ChangedDate] >= @Today - 30 ORDER BY [System.ChangedDate] DESC",
+        query.project
+    );
+
+    let wiql_url = format!(
+        "https://dev.azure.com/{}/{}/_apis/wit/wiql?api-version=7.0",
+        config.organization, query.project
+    );
+
+    let wiql = WiqlQuery {
+        query: closed_query,
+    };
+
+    let response = client
+        .post(&wiql_url)
+        .header(CONTENT_TYPE, "application/json")
+        .json(&wiql)
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        // Non-fatal: just skip closed item sync if query fails
+        return Ok(());
+    }
+
+    let wiql_response: WiqlResponse = response.json().await?;
+
+    for work_item_ref in &wiql_response.work_items {
+        let remote_id = work_item_ref.id.to_string();
+
+        // Check if we have a pending local task for this work item
+        if let Some(task) = taskwarrior::find_task_by_remote("azure", &remote_id)? {
+            println!("    Work item #{} was closed, cleaning up...", work_item_ref.id);
+
+            // Clean up the task (worktree, session, mark complete)
+            if let Err(e) = worktree::cleanup_merged_task(&task, &query.pm_project) {
+                eprintln!("    Warning: cleanup failed for work item #{}: {}", work_item_ref.id, e);
+            } else {
+                println!("    Cleaned up closed work item #{}: {}", work_item_ref.id, task.description);
+            }
+        }
     }
 
     Ok(())
@@ -327,4 +417,127 @@ pub async fn update_work_item_state(
     }
 
     Ok(())
+}
+
+/// Fetch work item details including description
+pub async fn fetch_work_item_details(
+    client: &reqwest::Client,
+    api_url: &str,
+) -> Result<(String, Option<String>)> {
+    let url = format!("{}?$expand=All&api-version=7.0", api_url);
+
+    let response = client.get(&url).send().await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(WfError::Azure(format!(
+            "Failed to fetch work item: {} - {}",
+            status, body
+        )));
+    }
+
+    let work_item: WorkItem = response.json().await?;
+    Ok((work_item.fields.title, work_item.fields.description))
+}
+
+/// Fetch comments for a work item
+pub async fn fetch_comments(
+    client: &reqwest::Client,
+    organization: &str,
+    project: &str,
+    work_item_id: u64,
+) -> Result<Vec<AzureComment>> {
+    let url = format!(
+        "https://dev.azure.com/{}/{}/_apis/wit/workItems/{}/comments?api-version=7.0-preview.4",
+        organization, project, work_item_id
+    );
+
+    let response = client.get(&url).send().await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(WfError::Azure(format!(
+            "Failed to fetch comments: {} - {}",
+            status, body
+        )));
+    }
+
+    let comments_response: AzureCommentsResponse = response.json().await?;
+    Ok(comments_response.comments)
+}
+
+/// Update work item description
+pub async fn update_work_item_body(
+    client: &reqwest::Client,
+    api_url: &str,
+    body: &str,
+) -> Result<()> {
+    let updates = vec![WorkItemUpdate {
+        op: "add".to_string(),
+        path: "/fields/System.Description".to_string(),
+        value: body.to_string(),
+    }];
+
+    let response = client
+        .patch(api_url)
+        .header(CONTENT_TYPE, "application/json-patch+json")
+        .query(&[("api-version", "7.0")])
+        .json(&updates)
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let resp_body = response.text().await.unwrap_or_default();
+        return Err(WfError::Azure(format!(
+            "Failed to update work item body: {} - {}",
+            status, resp_body
+        )));
+    }
+
+    Ok(())
+}
+
+/// Add a comment to a work item
+pub async fn create_comment(
+    client: &reqwest::Client,
+    organization: &str,
+    project: &str,
+    work_item_id: u64,
+    text: &str,
+) -> Result<AzureComment> {
+    let url = format!(
+        "https://dev.azure.com/{}/{}/_apis/wit/workItems/{}/comments?api-version=7.0-preview.4",
+        organization, project, work_item_id
+    );
+
+    let request = CreateAzureCommentRequest {
+        text: text.to_string(),
+    };
+
+    let response = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .json(&request)
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let resp_body = response.text().await.unwrap_or_default();
+        return Err(WfError::Azure(format!(
+            "Failed to create comment: {} - {}",
+            status, resp_body
+        )));
+    }
+
+    let comment: AzureComment = response.json().await?;
+    Ok(comment)
+}
+
+/// Parse work item ID from remote_id (format: "123")
+pub fn parse_work_item_id(remote_id: &str) -> Option<u64> {
+    remote_id.parse().ok()
 }

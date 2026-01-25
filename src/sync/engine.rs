@@ -96,7 +96,8 @@ pub async fn show_status() -> Result<()> {
     println!("GitHub:");
     println!("  Pending tasks: {}", github_pending.len());
     for task in github_pending.iter().take(5) {
-        println!("    - #{}: {}",
+        println!("    - [{}] #{}: {}",
+            task.id.map(|i| i.to_string()).unwrap_or_else(|| "?".to_string()),
             task.remote_id.as_deref().unwrap_or("?"),
             task.description
         );
@@ -108,7 +109,8 @@ pub async fn show_status() -> Result<()> {
     println!("\nAzure DevOps:");
     println!("  Pending tasks: {}", azure_pending.len());
     for task in azure_pending.iter().take(5) {
-        println!("    - #{}: {}",
+        println!("    - [{}] #{}: {}",
+            task.id.map(|i| i.to_string()).unwrap_or_else(|| "?".to_string()),
             task.remote_id.as_deref().unwrap_or("?"),
             task.description
         );
@@ -120,7 +122,8 @@ pub async fn show_status() -> Result<()> {
     if !completed.is_empty() {
         println!("\nCompleted (ready to push):");
         for task in &completed {
-            println!("  - [{}] #{}: {}",
+            println!("  - [{}] [{}] #{}: {}",
+                task.id.map(|i| i.to_string()).unwrap_or_else(|| "?".to_string()),
                 task.remote_source.as_deref().unwrap_or("?"),
                 task.remote_id.as_deref().unwrap_or("?"),
                 task.description
